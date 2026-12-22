@@ -306,3 +306,61 @@ func TestParseAuthCodeFormats(t *testing.T) {
 		}
 	}
 }
+
+func TestLoginPreservesCompanyOnlyForSameAccount(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/core/v1/user" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.Header.Get("Authorization") {
+		case "Bearer tok-user1":
+			_, _ = w.Write([]byte(`{"id":10,"email":"alice@example.com"}`))
+		case "Bearer tok-user2":
+			_, _ = w.Write([]byte(`{"id":20,"email":"bob@example.com"}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+		}
+	}))
+	defer srv.Close()
+
+	store := newTestFileStore(t)
+	if _, err := store.Save("", Session{Token: "tok-old", Email: "alice@example.com", UserID: 10, CompanyID: 555}); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{
+		Transport: srv.Client().Transport,
+		Store:     store,
+		Endpoints: Endpoints{
+			Auth:        AuthConfig{AuthURL: srv.URL, ClientID: "c", RedirectURI: "https://cloud.costpocket.com/login/callback"},
+			APIBase:     srv.URL,
+			ConnectBase: srv.URL + "/connect/v1",
+			CoreBase:    srv.URL + "/core/v1",
+			DigiURL:     srv.URL + "/api/document",
+		},
+	}
+
+	// Re-authenticating as the same user (ID 10) preserves CompanyID 555.
+	var out, errOut bytes.Buffer
+	opts.Stdin = strings.NewReader("tok-user1\n")
+	opts.Stdout, opts.Stderr = &out, &errOut
+	if code := Run(context.Background(), []string{"login", "--token-stdin"}, opts); code != 0 {
+		t.Fatalf("same-user login failed: code=%d stderr=%q", code, errOut.String())
+	}
+	loaded, err := store.Load("", "COSTPOCKET_")
+	if err != nil || loaded.Session.CompanyID != 555 {
+		t.Fatalf("expected CompanyID 555 preserved for same user, got %+v err=%v", loaded, err)
+	}
+
+	// Switching to a different user (ID 20) clears the previous default CompanyID.
+	out.Reset()
+	errOut.Reset()
+	opts.Stdin = strings.NewReader("tok-user2\n")
+	if code := Run(context.Background(), []string{"login", "--token-stdin"}, opts); code != 0 {
+		t.Fatalf("different-user login failed: code=%d stderr=%q", code, errOut.String())
+	}
+	loaded, err = store.Load("", "COSTPOCKET_")
+	if err != nil || loaded.Session.CompanyID != 0 || loaded.Session.UserID != 20 {
+		t.Fatalf("expected CompanyID cleared on account switch, got %+v err=%v", loaded, err)
+	}
+}

@@ -4,8 +4,11 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/zalando/go-keyring"
 )
 
 func newTestFileStore(t *testing.T) *SessionStore {
@@ -106,5 +109,92 @@ func TestTokenExpiry(t *testing.T) {
 	}
 	if _, ok := TokenExpiry("opaque-token"); ok {
 		t.Fatal("expected false for non-JWT token")
+	}
+}
+
+func TestSessionStoreDeleteReturnsKeyringErrorAndRemovesFile(t *testing.T) {
+	dir := t.TempDir()
+	filePath := filepath.Join(dir, "costpocket", "session.json")
+	if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filePath, []byte(`{"token":"file-tok"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := &SessionStore{
+		KeyringDelete: func(string, string) error { return errors.New("keyring locked") },
+		ConfigDir:     func() (string, error) { return dir, nil },
+	}
+	err := store.Delete("")
+	if err == nil || !strings.Contains(err.Error(), "keyring locked") {
+		t.Fatalf("expected keyring delete error, got %v", err)
+	}
+	if _, statErr := os.Stat(filePath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected session file to still be removed, stat err=%v", statErr)
+	}
+
+	// ErrNotFound from keyring is not treated as a failure.
+	store.KeyringDelete = func(string, string) error { return keyring.ErrNotFound }
+	if err := store.Delete(""); err != nil {
+		t.Fatalf("expected nil on ErrNotFound, got %v", err)
+	}
+}
+
+func TestSessionStoreSaveRefusesShadowedFileFallback(t *testing.T) {
+	dir := t.TempDir()
+	mem := map[string]string{
+		keyringService + "/session:default": `{"token":"old-tok","email":"old@example.com","savedAt":"2026-01-01T00:00:00Z"}`,
+	}
+
+	store := &SessionStore{
+		KeyringSet: func(string, string, string) error { return errors.New("write denied") },
+		KeyringGet: func(service, user string) (string, error) {
+			if v, ok := mem[service+"/"+user]; ok {
+				return v, nil
+			}
+			return "", keyring.ErrNotFound
+		},
+		KeyringDelete: func(string, string) error { return errors.New("delete denied") },
+		ConfigDir:     func() (string, error) { return dir, nil },
+	}
+
+	// Must fail rather than silently writing a file that the existing keyring entry would shadow.
+	if _, err := store.Save("", Session{Token: "new-tok", Email: "new@example.com"}); err == nil {
+		t.Fatal("expected Save to fail when existing keyring entry cannot be updated or removed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "costpocket", "session.json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no fallback file written on refused save, stat err=%v", err)
+	}
+
+	// When the old keyring entry can be deleted, file fallback succeeds and Load returns the new session.
+	store.KeyringDelete = func(service, user string) error {
+		delete(mem, service+"/"+user)
+		return nil
+	}
+	backend, err := store.Save("", Session{Token: "new-tok", Email: "new@example.com"})
+	if err != nil || backend != "file" {
+		t.Fatalf("expected file fallback after old keyring entry removed, got backend=%q err=%v", backend, err)
+	}
+	loaded, err := store.Load("", "COSTPOCKET_")
+	if err != nil || loaded.Session.Token != "new-tok" || loaded.Source != "file" {
+		t.Fatalf("expected newly saved file session, got %+v err=%v", loaded, err)
+	}
+
+	// Even if a stale older keyring entry later reappears, Load prefers the newer SavedAt session.
+	mem[keyringService+"/session:default"] = `{"token":"ancient-tok","savedAt":"2025-01-01T00:00:00Z"}`
+	loaded, err = store.Load("", "COSTPOCKET_")
+	if err != nil || loaded.Session.Token != "new-tok" || loaded.Source != "file" {
+		t.Fatalf("expected newer file session to win over older keyring entry, got %+v err=%v", loaded, err)
+	}
+
+	// Updating an existing session advances SavedAt so a file fallback beats the prior keyring copy.
+	prevSavedAt := loaded.Session.SavedAt
+	if _, err := store.UpdateCompany("", 888); err != nil {
+		t.Fatal(err)
+	}
+	updated, err := store.Load("", "COSTPOCKET_")
+	if err != nil || updated.Session.CompanyID != 888 || !updated.Session.SavedAt.After(prevSavedAt) {
+		t.Fatalf("expected UpdateCompany to persist company 888 with newer SavedAt, got %+v err=%v", updated, err)
 	}
 }

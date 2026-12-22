@@ -308,8 +308,9 @@ func (c *apiClient) cmdLogin(ctx context.Context, args []string, stdin io.Reader
 		}
 	}
 
-	// Preserve any previously saved default company ID for this profile.
-	if prev, err := c.store.Load(c.profile, c.envPrefix); err == nil && prev.Source != "env" && prev.Session.CompanyID > 0 {
+	// Preserve the previously saved default company ID only when re-authenticating
+	// as the same CostPocket account.
+	if prev, err := c.store.Load(c.profile, c.envPrefix); err == nil && prev.Source != "env" && prev.Session.CompanyID > 0 && sameSessionUser(prev.Session, sess) {
 		sess.CompanyID = prev.Session.CompanyID
 	}
 
@@ -419,6 +420,16 @@ func (c *apiClient) cmdConfig(args []string, out io.Writer) error {
 		"companyId": cid,
 		"storage":   storage,
 	})
+}
+
+func sameSessionUser(prev, next Session) bool {
+	if prev.UserID > 0 && next.UserID > 0 {
+		return prev.UserID == next.UserID
+	}
+	if prev.UserID > 0 || next.UserID > 0 {
+		return false
+	}
+	return prev.Email != "" && next.Email != "" && strings.EqualFold(prev.Email, next.Email)
 }
 
 func validProfileName(name string) bool {

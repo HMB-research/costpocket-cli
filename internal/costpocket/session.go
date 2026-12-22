@@ -77,26 +77,59 @@ func (s *SessionStore) sessionFilePath(profile string) (string, error) {
 	return filepath.Join(base, "costpocket", name), nil
 }
 
+func (s *SessionStore) useKeyring(profile string) bool {
+	if s.FileOnly {
+		return false
+	}
+	if profile == "" && strings.TrimSpace(os.Getenv("COSTPOCKET_SESSION_FILE")) != "" {
+		return false
+	}
+	return true
+}
+
+func (s *SessionStore) keyringHasEntry(profile string) bool {
+	if !s.useKeyring(profile) || s.KeyringGet == nil {
+		return false
+	}
+	raw, err := s.KeyringGet(keyringService, keyringUser(profile))
+	return err == nil && strings.TrimSpace(raw) != ""
+}
+
 // Save stores the session in the OS keyring when available, falling back to an
 // owner-only (0600) config file on headless systems without a keyring daemon.
 func (s *SessionStore) Save(profile string, sess Session) (string, error) {
 	if strings.TrimSpace(sess.Token) == "" {
 		return "", errors.New("cannot save empty session token")
 	}
-	if sess.SavedAt.IsZero() {
-		sess.SavedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	if !now.After(sess.SavedAt) {
+		now = sess.SavedAt.Add(time.Nanosecond)
 	}
+	sess.SavedAt = now
 	raw, err := json.Marshal(sess)
 	if err != nil {
 		return "", err
 	}
-	if !s.FileOnly && s.KeyringSet != nil {
-		if err := s.KeyringSet(keyringService, keyringUser(profile), string(raw)); err == nil {
+	if s.useKeyring(profile) && s.KeyringSet != nil {
+		if setErr := s.KeyringSet(keyringService, keyringUser(profile), string(raw)); setErr == nil {
 			// Remove any stale file fallback so only one store holds the secret.
 			if path, pathErr := s.sessionFilePath(profile); pathErr == nil {
 				_ = os.Remove(path)
 			}
 			return "keyring", nil
+		} else {
+			// Ensure no existing keyring entry remains able to shadow the file fallback.
+			if s.KeyringDelete != nil {
+				if delErr := s.KeyringDelete(keyringService, keyringUser(profile)); delErr != nil &&
+					!errors.Is(delErr, keyring.ErrNotFound) &&
+					!errors.Is(delErr, keyring.ErrUnsupportedPlatform) {
+					if s.keyringHasEntry(profile) {
+						return "", fmt.Errorf("cannot update session in OS keyring (%w) and existing keyring entry could not be removed (%v)", setErr, delErr)
+					}
+				}
+			} else if s.keyringHasEntry(profile) {
+				return "", fmt.Errorf("cannot update session in OS keyring (%w) while an existing keyring entry remains", setErr)
+			}
 		}
 	}
 	path, err := s.sessionFilePath(profile)
@@ -136,8 +169,10 @@ func (s *SessionStore) Save(profile string, sess Session) (string, error) {
 	return "file", nil
 }
 
-// Load retrieves a session from environment variables first, then OS keyring,
-// then the owner-only file fallback.
+// Load retrieves a session from environment variables first, then OS keyring
+// and the owner-only file fallback. If both keyring and file contain valid
+// sessions, the one with the newer SavedAt timestamp wins so a stale keyring
+// entry cannot shadow a newer file fallback.
 func (s *SessionStore) Load(profile, envPrefix string) (StoredSession, error) {
 	if token := strings.TrimSpace(os.Getenv(envPrefix + "TOKEN")); token != "" {
 		return StoredSession{
@@ -145,47 +180,69 @@ func (s *SessionStore) Load(profile, envPrefix string) (StoredSession, error) {
 			Source:  "env",
 		}, nil
 	}
-	if !s.FileOnly && s.KeyringGet != nil {
+	var keyringStored *StoredSession
+	if s.useKeyring(profile) && s.KeyringGet != nil {
 		if raw, err := s.KeyringGet(keyringService, keyringUser(profile)); err == nil && strings.TrimSpace(raw) != "" {
 			var sess Session
-			if err := json.Unmarshal([]byte(raw), &sess); err == nil && sess.Token != "" {
-				return StoredSession{Session: sess, Source: "keyring"}, nil
+			if err := json.Unmarshal([]byte(raw), &sess); err == nil && strings.TrimSpace(sess.Token) != "" {
+				keyringStored = &StoredSession{Session: sess, Source: "keyring"}
 			}
 		}
 	}
-	path, err := s.sessionFilePath(profile)
-	if err != nil {
-		return StoredSession{}, err
-	}
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return StoredSession{}, os.ErrNotExist
+	var fileStored *StoredSession
+	var fileErr error
+	path, pathErr := s.sessionFilePath(profile)
+	if pathErr != nil {
+		fileErr = pathErr
+	} else if raw, err := os.ReadFile(path); err == nil {
+		var sess Session
+		if err := json.Unmarshal(raw, &sess); err != nil || strings.TrimSpace(sess.Token) == "" {
+			fileErr = errors.New("stored CostPocket session is invalid; run 'costpocket login' again")
+		} else {
+			fileStored = &StoredSession{Session: sess, Source: "file"}
 		}
-		return StoredSession{}, err
+	} else {
+		fileErr = err
 	}
-	var sess Session
-	if err := json.Unmarshal(raw, &sess); err != nil || strings.TrimSpace(sess.Token) == "" {
-		return StoredSession{}, errors.New("stored CostPocket session is invalid; run 'costpocket login' again")
+
+	if keyringStored != nil && fileStored != nil {
+		if fileStored.Session.SavedAt.After(keyringStored.Session.SavedAt) {
+			return *fileStored, nil
+		}
+		return *keyringStored, nil
 	}
-	return StoredSession{Session: sess, Source: "file"}, nil
+	if keyringStored != nil {
+		return *keyringStored, nil
+	}
+	if fileStored != nil {
+		return *fileStored, nil
+	}
+	if errors.Is(fileErr, os.ErrNotExist) {
+		return StoredSession{}, os.ErrNotExist
+	}
+	return StoredSession{}, fileErr
 }
 
 // Delete removes any stored session from both keyring and file store.
+// Returns an error if keyring deletion fails for any reason other than
+// ErrNotFound or ErrUnsupportedPlatform, while still attempting file deletion.
 func (s *SessionStore) Delete(profile string) error {
-	var firstErr error
-	if !s.FileOnly && s.KeyringDelete != nil {
-		if err := s.KeyringDelete(keyringService, keyringUser(profile)); err != nil && !errors.Is(err, keyring.ErrNotFound) {
-			// Ignore unavailable keyring daemon on headless hosts; still delete file.
-			_ = err
+	var errs []error
+	if s.useKeyring(profile) && s.KeyringDelete != nil {
+		if err := s.KeyringDelete(keyringService, keyringUser(profile)); err != nil &&
+			!errors.Is(err, keyring.ErrNotFound) &&
+			!errors.Is(err, keyring.ErrUnsupportedPlatform) {
+			errs = append(errs, fmt.Errorf("cannot remove session from OS keyring: %w", err))
 		}
 	}
 	if path, err := s.sessionFilePath(profile); err == nil {
 		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-			firstErr = err
+			errs = append(errs, err)
 		}
+	} else {
+		errs = append(errs, err)
 	}
-	return firstErr
+	return errors.Join(errs...)
 }
 
 // UpdateCompany persists the default company ID on an existing stored session.
